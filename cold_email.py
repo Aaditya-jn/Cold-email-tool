@@ -2,30 +2,34 @@
 """
 Cold Email Automation Tool
 ---------------------------
-Stores your default cold-email template once. For each send, you give
-it a recipient email + an optional job description (JD). If the JD's
-role focus differs from your template's default role, Gemini rewrites
-the email to match the JD while keeping your voice/structure. You
-always see a preview and must confirm before it sends via Gmail API.
+Stores your default cold-email template. For each send, you give it a
+recipient email, optional recipient name, optional company name/website,
+and an optional job description (JD). Gemini can:
+  - adapt the email to the JD's role if it differs from your template's
+    default role
+  - add a short, grounded line about how you could specifically help that
+    company, based on real text fetched from their website
+
+You always see a preview and must confirm before it sends via Gmail API,
+with your resume auto-attached.
 
 Setup (one-time):
-    1. pip install google-auth google-auth-oauthlib google-api-python-client google-genai
+    1. pip install google-auth google-auth-oauthlib google-api-python-client google-genai requests
     2. Enable Gmail API in Google Cloud Console, download OAuth client
        credentials as `credentials.json` in this folder.
     3. Get a Gemini API key: https://aistudio.google.com/app/apikey
        export GEMINI_API_KEY="your-key-here"
     4. Run: python cold_email.py setup-template
-       (paste your default cold email template once)
     5. Run: python cold_email.py send
-       (enter recipient email + optional JD each time)
 
 Files created in this folder:
     template.json   - your stored default template
     sent_log.json   - log of every email sent (prevents duplicate sends)
     credentials.json - your Gmail OAuth client (you provide this)
     token.json      - auto-created after first Gmail login
-    resume.pdf      - put your resume here; it's auto-attached to every
-                      email if present (skipped silently if missing)
+
+Resume: points directly at RESUME_FILE below (defaults to your Downloads
+file) - no need to copy it into this folder anymore.
 """
 
 import os
@@ -41,7 +45,11 @@ from datetime import datetime
 
 TEMPLATE_FILE = "template.json"
 LOG_FILE = "sent_log.json"
-RESUME_FILE = "resume.pdf"
+
+# Points straight at your Downloads resume - update this path whenever you
+# save a new resume under a different filename.
+RESUME_FILE = os.path.expanduser("~/Downloads/Aaditya_Jain_resume.pdf")
+
 SCOPES = ["https://www.googleapis.com/auth/gmail.send"]
 
 
@@ -72,7 +80,6 @@ def setup_template():
         if line.strip() == "END":
             break
         lines.append(line)
-    full_text = "\n".join(lines)
 
     subject = ""
     body_lines = []
@@ -85,7 +92,7 @@ def setup_template():
 
     default_role = input(
         "\nWhat role is this template originally written for? "
-        "(e.g. 'Full Stack Engineer'): "
+        "(e.g. 'AI Engineering'): "
     ).strip()
 
     save_json(TEMPLATE_FILE, {
@@ -96,9 +103,62 @@ def setup_template():
     print(f"\nSaved template.json (default role: {default_role})")
 
 
+# ---------- Company research ----------
+
+def fetch_company_text(url):
+    """Fetch and lightly clean visible text from a company website."""
+    import requests
+    from html.parser import HTMLParser
+
+    class TextExtractor(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.skip = False
+            self.chunks = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag in ("script", "style"):
+                self.skip = True
+
+        def handle_endtag(self, tag):
+            if tag in ("script", "style"):
+                self.skip = False
+
+        def handle_data(self, data):
+            if not self.skip:
+                text = data.strip()
+                if text:
+                    self.chunks.append(text)
+
+    try:
+        resp = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+        resp.raise_for_status()
+    except Exception as e:
+        print(f"  Could not fetch {url}: {e}")
+        return ""
+
+    extractor = TextExtractor()
+    extractor.feed(resp.text)
+    full_text = " ".join(extractor.chunks)
+    return full_text[:4000]  # keep it short, this just needs flavor not everything
+
+
+def get_company_context(company_name, company_url):
+    """Return a short block of real text about the company, for Gemini to use."""
+    if not company_url:
+        return ""
+    print(f"\nFetching {company_url} to learn about {company_name or 'the company'}...")
+    text = fetch_company_text(company_url)
+    if not text:
+        print("  No usable text found, skipping company personalization.")
+        return ""
+    print("  Got it.")
+    return text
+
+
 # ---------- Gemini rewrite ----------
 
-def adapt_email_with_gemini(template, jd_text):
+def adapt_email_with_gemini(template, jd_text, company_name, company_context):
     from google import genai
 
     api_key = os.environ.get("GEMINI_API_KEY")
@@ -107,34 +167,45 @@ def adapt_email_with_gemini(template, jd_text):
         sys.exit(1)
     client = genai.Client(api_key=api_key)
 
-    prompt = f"""You are helping adapt a cold outreach email to match a specific job description.
+    jd_block = f"""
+JOB DESCRIPTION OF THE ROLE I'M APPLYING TO:
+{jd_text}
+""" if jd_text else ""
+
+    company_block = f"""
+REAL INFORMATION ABOUT THE COMPANY ({company_name or "this company"}), SCRAPED FROM THEIR WEBSITE:
+{company_context}
+""" if company_context else ""
+
+    prompt = f"""You are helping adapt a cold outreach email.
 
 MY DEFAULT COLD EMAIL TEMPLATE (originally written for a "{template['default_role']}" role):
 Subject: {template['subject']}
 
 Body:
 {template['body']}
-
 ---
-
-JOB DESCRIPTION OF THE ROLE I'M NOW APPLYING TO:
-{jd_text}
-
+{jd_block}
+{company_block}
 ---
-
 TASK:
-1. Compare the JD's actual role focus to my template's default role ("{template['default_role']}").
-2. If they differ meaningfully (e.g. template is for Full Stack but JD is for AI Engineering),
-   rewrite the email so the skills, project mentions, and framing match what the JD is
-   actually asking for. Keep my original voice, tone, structure, and length as close as
-   possible — only adjust the role-specific content.
-3. If the JD role already matches my template's default role closely, return the template
-   UNCHANGED.
-4. Never invent skills, experience, or claims I didn't already mention in the template.
-   Only re-emphasize or re-frame what's already there to fit the JD better.
+1. If a JD is given and its role focus differs meaningfully from my template's
+   default role ("{template['default_role']}"), rewrite the email so the skills,
+   project mentions, and framing match what the JD is actually asking for. Keep
+   my original voice, tone, structure, and length as close as possible. If no
+   JD is given, or the JD role already matches, leave the role-framing unchanged.
+2. If real company information is given above, add ONE short sentence (not a
+   paragraph) into the body - ideally right before the closing "Thank you for
+   your time" line - that shows I've looked into what they do and connects it
+   to something concrete from my background. Base this ONLY on what's in the
+   scraped company text above. Do not invent facts about the company. If the
+   scraped text is too generic/unhelpful to say anything specific, skip this
+   and leave the email as-is rather than writing something vague or wrong.
+3. Never invent skills, experience, or claims about ME that aren't already in
+   my template.
 
 Return ONLY valid JSON, no markdown fences, no preamble, in this exact format:
-{{"subject": "...", "body": "...", "was_changed": true or false}}
+{{"subject": "...", "body": "...", "was_changed": true or false, "company_line_added": true or false}}
 """
 
     response = client.models.generate_content(
@@ -165,15 +236,18 @@ def get_gmail_service():
         creds = Credentials.from_authorized_user_file("token.json", SCOPES)
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        else:
+            try:
+                creds.refresh(Request())
+            except Exception:
+                print("Saved login expired/revoked - re-authorizing in browser...")
+                creds = None
+        if not creds:
             if not os.path.exists("credentials.json"):
                 print("ERROR: credentials.json not found. See setup instructions at top of this file.")
                 sys.exit(1)
             flow = InstalledAppFlow.from_client_secrets_file("credentials.json", SCOPES)
             creds = flow.run_local_server(port=0)
         save_json("token.json", json.loads(creds.to_json()))
-    from googleapiclient.discovery import build
     return build("gmail", "v1", credentials=creds)
 
 
@@ -216,6 +290,16 @@ def send_flow():
         sys.exit(1)
 
     to_email = input("Recipient email: ").strip()
+    recipient_name = input(
+        "Recipient's name (e.g. 'Shivani Yadav'), or leave blank to keep the placeholder: "
+    ).strip()
+    company_name = input(
+        "Company name (optional, for personalization): "
+    ).strip()
+    company_url = input(
+        "Company website URL (optional, e.g. https://company.com): "
+    ).strip()
+
     print("Paste the job description (optional). Leave blank + Enter to skip.")
     print("If pasting multi-line, end with a single line: END")
     first_line = input()
@@ -231,16 +315,25 @@ def send_flow():
                 jd_lines.append(line)
         jd_text = "\n".join(jd_lines).strip()
 
-    if jd_text:
-        print("\nAdapting email to JD with Gemini...")
-        result = adapt_email_with_gemini(template, jd_text)
+    company_context = get_company_context(company_name, company_url)
+
+    if jd_text or company_context:
+        print("\nAdapting email with Gemini...")
+        result = adapt_email_with_gemini(template, jd_text, company_name, company_context)
         subject, body = result["subject"], result["body"]
         if result.get("was_changed"):
             print("-> Email was adapted to match this JD.")
-        else:
-            print("-> JD matches your default role; template used as-is.")
+        if result.get("company_line_added"):
+            print("-> Added a line referencing the company's real info.")
+        if not result.get("was_changed") and not result.get("company_line_added"):
+            print("-> Template used as-is (nothing specific enough to add).")
     else:
         subject, body = template["subject"], template["body"]
+
+    if recipient_name:
+        for placeholder in ["[Name of the hr, founder]", "[Name]", "{name}"]:
+            subject = subject.replace(placeholder, recipient_name)
+            body = body.replace(placeholder, recipient_name)
 
     has_resume = os.path.exists(RESUME_FILE)
 
@@ -265,6 +358,7 @@ def send_flow():
     send_email(to_email, subject, body, attachment_path=RESUME_FILE if has_resume else None)
     log.append({
         "to": to_email,
+        "company": company_name,
         "subject": subject,
         "jd_provided": bool(jd_text),
         "resume_attached": has_resume,
@@ -294,7 +388,8 @@ def main():
         if not log:
             print("No emails sent yet.")
         for entry in log:
-            print(f"{entry['timestamp']}  ->  {entry['to']}  ({entry['subject']})")
+            company = f" @ {entry['company']}" if entry.get("company") else ""
+            print(f"{entry['timestamp']}  ->  {entry['to']}{company}  ({entry['subject']})")
     else:
         print(f"Unknown command: {cmd}")
 
